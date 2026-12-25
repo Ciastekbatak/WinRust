@@ -1,10 +1,10 @@
-use crate::{hw, net, perf, store, suspect, sys};
+use crate::{hw, store, suspect, sys};
 use std::collections::{HashMap, VecDeque};
 use super::{Data, DiskState, EMA_SECS, Gathered, HistAcc, NicState, Proc, gather, push, timestamp};
 
 impl Data {
     /// Вносит готовый опрос. Возвращает сообщения от правил (их показывает интерфейс).
-    pub fn apply(&mut self, Gathered { dt, sample, slow }: Gathered) -> Vec<String> {
+    pub fn apply(&mut self, Gathered { dt, span, net, meminfo, sample, slow, usage }: Gathered) -> Vec<String> {
         let src = self.src.clone();
         let src = gather::lock(&src);
         // whole seconds this tick stands for (rules and history count seconds, not ticks); the remainder carries over, so
@@ -23,8 +23,7 @@ impl Data {
             self.cpu_brand = src.sys.cpus().first().map_or(String::new(), |c| c.brand().trim().to_string());
         }
         self.mem_pct = (100.0 * used as f64 / total as f64) as f32;
-        let cores = src.sys.cpus().len().max(1) as f32;
-        let cur: HashMap<u32, f32> = src.sys.processes().values().map(|p| (p.pid().as_u32(), p.cpu_usage() / cores)).collect();
+        let cur: HashMap<u32, f32> = src.sys.processes().keys().map(|p| p.as_u32()).map(|p| (p, usage.get(&p).map_or(0.0, |u| u.cpu))).collect();
         self.ema.retain(|k, _| cur.contains_key(k));
         let ema = (1.0 - (-dt / EMA_SECS).exp()) as f32;
         for (k, v) in &cur {
@@ -32,10 +31,10 @@ impl Data {
             *e += ema * (*v - *e);
         }
         if self.etw.is_some() {
-            self.net = net::drain().into_iter().map(|(pid, (rx, tx))| (pid, (rx + tx) as f64 / dt)).collect();
+            self.net = net;
         }
         self.sample = sample;
-        self.meminfo = perf::mem_info();
+        self.meminfo = meminfo;
         // один запрос к ядру на такт: из него и доля драйверов, и загрузка каждого процессора с временем ядра
         // общая загрузка берётся из тех же счётчиков, что и по процессорам и время ядра: иначе общий график и плитки
         // расходились бы; sysinfo остаётся запасным путём, если ядро не ответило
@@ -83,7 +82,7 @@ impl Data {
             let name = p.name().to_string_lossy().into_owned();
             let facts = suspect::Facts { name: &name, exe: exe.as_deref(), parent: parent.as_deref(), exists, sig, windir };
             let reasons = self.assessed.reasons(pid, &facts, lang, suspect::assess);
-            let d = p.disk_usage();
+            let u = usage.get(&pid).copied().unwrap_or_default();
             self.procs.push(Proc {
                 pid,
                 ppid: p.parent().map_or(0, |x| x.as_u32()),
@@ -91,9 +90,9 @@ impl Data {
                 exe,
                 cpu: cur.get(&pid).copied().unwrap_or(0.0),
                 avg: self.ema.get(&pid).copied().unwrap_or(0.0),
-                mem: p.memory(),
-                commit: p.virtual_memory(), // sysinfo reads PrivateUsage there on Windows
-                disk: if first { 0.0 } else { (d.read_bytes + d.written_bytes) as f64 / dt },
+                mem: u.mem,
+                commit: u.commit,
+                disk: if first { 0.0 } else { u.disk },
                 net: self.net.get(&pid).copied().unwrap_or(0.0),
                 gpu: self.sample.gpu_by_pid.get(&pid).copied().unwrap_or(0.0),
                 reasons,
@@ -110,7 +109,7 @@ impl Data {
         let (rx, tx) = self.sample.net.as_ref().map_or_else(
             || {
                 let r = src.nets.iter().fold((0u64, 0u64), |a, (_, n)| (a.0 + n.received(), a.1 + n.transmitted()));
-                (r.0 as f64 / dt, r.1 as f64 / dt)
+                (r.0 as f64 / span, r.1 as f64 / span)
             },
             |n| (n.rx, n.tx),
         );

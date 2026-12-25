@@ -14,6 +14,7 @@ mod gather;
 mod hints;
 mod refresh;
 mod slow;
+mod usage;
 mod warm;
 
 pub use gather::{Gathered, gather};
@@ -33,7 +34,7 @@ pub struct Proc {
     pub exe: Option<String>,
     pub cpu: f32, // % от всех ядер
     pub avg: f32, // среднее за ~30 с
-    pub mem: u64,
+    pub mem: u64, // private working set: Windows' "Memory" column
     pub commit: u64, // private bytes: what the process holds of the commit charge (Windows' "Commit size", #404)
     pub disk: f64, // байт/с (чтение+запись)
     pub net: f64,  // байт/с, только при включённом ETW
@@ -220,6 +221,7 @@ impl Data {
                 perf: None,
                 prev: Instant::now(),
                 slow: Default::default(),
+                usages: Default::default(),
             })),
             mem_used: 0,
             mem_total: 0,
