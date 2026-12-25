@@ -6,7 +6,7 @@ Task Manager opens this one. Test with `scripts\check.ps1 -p rtaskmgr-win32`. Us
 | File under `src/` | What |
 |---|---|
 | `main.rs`, `events.rs` | entry point, ETW self-check, and Win32/NWG event loop bindings |
-| `app/` (`mod`, `layout`, `mouse`, `clicks`, `keyboard`, `menus`, `actions`, `row_actions`, `lifecycle`) | the window: UI state, layout, input, menus, actions, and lifecycle |
+| `app/` (`mod`, `layout`, `mouse`, `clicks`, `keyboard`, `menus`, `actions`, `row_actions`, `ending`, `jobs`, `lifecycle`) | the window: UI state, layout, input, menus, actions, and lifecycle |
 | `model/` (`mod`, `rows`, `build`) | pages, columns, table rows, and per-page row construction |
 | `data/` (`mod`, `gather`, `slow`, `refresh`, `warm`, `hints`) | system data: processes, services, startup, history, rules, and diagnostic hints; `gather` is the slow polling (a thread of its own per tick) with `slow` for what is read every few seconds (services, titles, GPU temperature), `refresh` puts its result into `Data` on the UI thread |
 | `draw/` (`mod`, `table`, `overlays`, `perf_view`, `perf_layout`, `perf_items`), `ui/` (`mod`, `canvas`) | painting each page (GDI); theme, fonts, and drawing primitives |

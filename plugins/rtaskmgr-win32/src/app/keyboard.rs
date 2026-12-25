@@ -130,13 +130,10 @@ impl App {
             ui.tip = None;
         }
         self.search.set_text("");
-        {
-            let mut d = self.data.borrow_mut();
-            match p {
-                Page::Startup => d.load_startup(),
-                Page::History => d.load_history(),
-                _ => {}
-            }
+        match p {
+            Page::Startup => self.read_startup(),
+            Page::History => self.data.borrow_mut().load_history(),
+            _ => {}
         }
         self.rebuild();
         self.save_settings();
@@ -230,6 +227,7 @@ impl App {
         self.gathering.set(false);
         let notes = self.data.borrow_mut().apply(g);
         self.ticked(notes);
+        self.read_again();
     }
 
     fn ticked(&self, mut notes: Vec<String>) {
@@ -247,7 +245,7 @@ impl App {
             let page = self.ui.borrow().page;
             let mut d = self.data.borrow_mut();
             if page == Page::Startup && d.every(10) {
-                d.load_startup();
+                self.read_startup();
             }
             if page == Page::History && d.every(30) {
                 d.load_history();

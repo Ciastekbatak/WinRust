@@ -10,6 +10,8 @@ use winapi::um::winuser::*;
 
 mod actions;
 mod clicks;
+mod ending;
+mod jobs;
 mod keyboard;
 mod layout;
 mod lifecycle;
@@ -17,6 +19,7 @@ mod menus;
 mod mouse;
 mod row_actions;
 
+pub use jobs::JOB_DONE;
 pub use layout::REPAINT_TIMER;
 pub use menus::set_menu_theme;
 #[cfg(test)]

@@ -108,6 +108,10 @@ pub(crate) fn run_loop(app: Rc<App>) {
                 a.on_gathered();
                 Some(0)
             }
+            JOB_DONE => {
+                a.on_jobs_done();
+                Some(0)
+            }
             WM_TIMER if w == REPAINT_TIMER => unsafe {
                 KillTimer(hwnd, w);
                 InvalidateRect(hwnd, std::ptr::null(), 0);
