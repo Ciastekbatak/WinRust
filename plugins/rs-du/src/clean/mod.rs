@@ -13,7 +13,7 @@ pub(super) const QUAR_DAYS: u64 = 30;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Risk { Safe, Rebuild, Ask }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum How { Wipe, Remove, Quarantine, Components, Hibernation }
+enum How { Wipe, Remove, Target, Quarantine, Components, Hibernation }
 
 struct Item { risk: Risk, how: How, label: String, note: &'static str, paths: Vec<PathBuf>, bytes: u64, min_age: Duration }
 
@@ -174,16 +174,22 @@ fn select(s: &str, sel: &mut [bool]) {
 }
 
 
+mod ai;
+mod modes;
 mod quarantine;
+mod rust;
 mod system;
-use system::{free_space, measure, records_access, system_items, system_tool};
+use system::{free_space, measure, measure_all, records_access, system_items, system_tool};
 
+pub use modes::{Mode, Opts};
+use modes::mode_named;
 pub use quarantine::{purge, restore};
 use quarantine::{quarantine, remove};
 #[cfg(test)]
 use quarantine::{parse, save};
 
-pub fn clean(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char, apply: bool, ask: bool, all: bool, safe_only: bool) {
+/// The full list.
+fn everything(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char) -> Vec<Item> {
     let mut items = rules();
     // Portable programs ship node_modules next to package.json too and cannot be told from a project: never picked by default.
     let (node, target): (Vec<_>, Vec<_>) = projects(recs, tot, drive).into_iter().partition(|(p, _)| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("node_modules")));
@@ -199,9 +205,15 @@ pub fn clean(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char, app
     items.extend(dl);
     items.extend(big_old(recs, tot, drive, &skip));
     items.extend(system_items(drive));
-    items.retain_mut(|i| {
-        i.paths.retain(|p| p.exists() && !linked(p));
-        if i.bytes == 0 { i.bytes = i.paths.iter().map(|p| measure(i.how, p)).sum(); }
+    items
+}
+
+pub fn clean(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char, o: Opts) {
+    let Opts { mode, apply, ask, all, safe_only } = o;
+    let (mut items, busy) = modes::find(recs, tot, drive, mode);
+    for i in &mut items { i.paths.retain(|p| p.exists() && !linked(p)); }
+    measure_all(&mut items);
+    items.retain(|i| {
         i.how == How::Components || i.bytes >= 1 << 20 // crumbs (an "empty" recycle bin is 987 bytes) are noise
     });
     items.sort_by_key(|i| (i.risk as u8, Reverse(i.bytes)));
@@ -223,11 +235,17 @@ pub fn clean(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char, app
     }
     let mut sel: Vec<bool> = items.iter().map(|i| all || if safe_only { i.risk == Risk::Safe } else { i.risk != Risk::Ask }).collect();
     let sum = |sel: &[bool]| -> u64 { items.iter().zip(sel).filter(|(_, s)| **s).map(|(i, _)| i.bytes).sum() };
+    if !busy.is_empty() { println!("{}", tf!("\nПропущено, сейчас используется: {}", "\nLeft out, in use right now: {}", ja: "\n使用中のためスキップしました: {}", pt: "\nDeixado de fora, em uso agora: {}", zh: "\n正在使用，已跳过：{}", es: "\nSe omite, está en uso ahora: {}", de: "\nAusgelassen, gerade in Benutzung: {}", fr: "\nIgnoré, en cours d’utilisation : {}", tr: "\nAtlandı, şu anda kullanımda: {}", tw: "\n使用中，已略過：{}", uk: "\nПропущено, зараз використовується: {}", busy.join(", "))); }
     println!("{}", tf!("\nМожно освободить: {} безопасно, {} всего ({} мест)", "\nYou can free: {} safely, {} in total ({} places)", ja: "\n解放できる容量: 安全なもの {}、合計 {} ({} 件)", pt: "\nVocê pode liberar: {} com segurança, {} no total ({} locais)", zh: "\n可以安全释放：{}，总计 {}（{} 处）", es: "\nPuedes liberar: {} de forma segura, {} en total ({} lugares)", de: "\nSie können {} sicher freigeben, insgesamt {} ({} Orte)", fr: "\nEspace récupérable : {} sans risque, {} au total ({} emplacements)", tr: "\nGüvenle açılabilecek alan: {}. Toplam: {} ({} konum)", tw: "\n可安全釋放：{}，總計 {}（{} 處）", uk: "\nМожна звільнити: {} безпечно, {} усього ({} місць)", human(sum(&sel)), human(items.iter().map(|i| i.bytes).sum()), items.len()));
     let line = |p: &str| { print!("{p}"); let _ = std::io::stdout().flush(); let mut l = String::new(); if std::io::stdin().read_line(&mut l).unwrap_or(0) == 0 { l.push('n'); } l };
     if !apply && !ask { println!("{}", t!("(только просмотр; --apply удалит безопасное, --apply --all всё, --apply --safe только зелёное)", "(preview only; --apply deletes the safe items, --apply --all everything, --apply --safe only the green ones)", ja: "(プレビューのみ。--apply で安全な項目を削除、--apply --all ですべて、--apply --safe で緑の項目のみ)", pt: "(apenas visualização; --apply exclui os itens seguros, --apply --all tudo, --apply --safe só os verdes)", zh: "（仅预览；--apply 删除安全项，--apply --all 删除全部，--apply --safe 只删除绿色项）", es: "(solo vista previa; --apply elimina lo seguro, --apply --all todo, --apply --safe solo lo verde)", de: "(nur Vorschau; --apply löscht die sicheren Elemente, --apply --all alles, --apply --safe nur die grünen)", fr: "(aperçu uniquement ; --apply supprime les éléments sans risque, --apply --all supprime tout, --apply --safe supprime uniquement les éléments verts)", tr: "(yalnızca önizleme; --apply güvenli öğeleri, --apply --all hepsini, --apply --safe yalnızca yeşilleri siler)", tw: "（僅供預覽；--apply 刪除安全項目，--apply --all 刪除全部，--apply --safe 僅刪除綠色項目）", uk: "(лише перегляд; --apply видалить безпечні, --apply --all — усе, --apply --safe — лише зелені)")); return; }
+    if !apply && mode == Mode::Full {
+        println!("{}", t!("ai = только ИИ-инструменты (Antigravity, Claude Code, Codex, T3 Code, Orca), rust = только сборки Rust", "ai = only AI tools (Antigravity, Claude Code, Codex, T3 Code, Orca), rust = only Rust builds", ja: "ai = AI ツールのみ (Antigravity、Claude Code、Codex、T3 Code、Orca)、rust = Rust のビルドのみ", pt: "ai = só ferramentas de IA (Antigravity, Claude Code, Codex, T3 Code, Orca), rust = só compilações Rust", zh: "ai = 仅 AI 工具（Antigravity、Claude Code、Codex、T3 Code、Orca），rust = 仅 Rust 构建", es: "ai = solo herramientas de IA (Antigravity, Claude Code, Codex, T3 Code, Orca), rust = solo compilaciones de Rust", de: "ai = nur KI-Werkzeuge (Antigravity, Claude Code, Codex, T3 Code, Orca), rust = nur Rust-Builds", fr: "ai = outils d’IA seulement (Antigravity, Claude Code, Codex, T3 Code, Orca), rust = compilations Rust seulement", tr: "ai = yalnızca yapay zekâ araçları (Antigravity, Claude Code, Codex, T3 Code, Orca), rust = yalnızca Rust derlemeleri", tw: "ai = 僅 AI 工具（Antigravity、Claude Code、Codex、T3 Code、Orca），rust = 僅 Rust 建置", uk: "ai = лише ШІ-інструменти (Antigravity, Claude Code, Codex, T3 Code, Orca), rust = лише збірки Rust"));
+    }
     if !apply {
-        select(&line(t!("Enter = очистить безопасное (зелёное и жёлтое), a = всё, 12,13 = безопасное + эти номера, n = отмена: ", "Enter = clean the safe items (green and yellow), a = everything, 12,13 = safe + these numbers, n = cancel:", ja: "Enter = 安全な項目 (緑と黄) を削除、a = すべて、12,13 = 安全な項目 + 指定番号、n = キャンセル:", pt: "Enter = limpar os itens seguros (verdes e amarelos), a = tudo, 12,13 = seguros + esses números, n = cancelar:", zh: "Enter = 清理安全项（绿色和黄色），a = 全部，12,13 = 安全项 + 这些编号，n = 取消：", es: "Enter = limpiar lo seguro (verde y amarillo), a = todo, 12,13 = lo seguro + esos números, n = cancelar:", de: "Enter = sichere Elemente bereinigen (grün und gelb), a = alles, 12,13 = sichere + diese Nummern, n = abbrechen: ", fr: "Entrée = nettoyer les éléments sans risque (verts et jaunes), a = tout, 12,13 = sans risque + ces numéros, n = annuler :", tr: "Enter = güvenli öğeleri temizle (yeşil ve sarı), a = hepsi, 12,13 = güvenliler + bu numaralar, n = iptal:", tw: "Enter = 清理安全項目（綠色與黃色）、a = 全部、12,13 = 安全項目 + 指定編號、n = 取消：", uk: "Enter = очистити безпечне (зелене й жовте), a = усе, 12,13 = безпечне + ці номери, n = скасувати: ")), &mut sel);
+        let answer = line(t!("Enter = очистить безопасное (зелёное и жёлтое), a = всё, 12,13 = безопасное + эти номера, n = отмена: ", "Enter = clean the safe items (green and yellow), a = everything, 12,13 = safe + these numbers, n = cancel:", ja: "Enter = 安全な項目 (緑と黄) を削除、a = すべて、12,13 = 安全な項目 + 指定番号、n = キャンセル:", pt: "Enter = limpar os itens seguros (verdes e amarelos), a = tudo, 12,13 = seguros + esses números, n = cancelar:", zh: "Enter = 清理安全项（绿色和黄色），a = 全部，12,13 = 安全项 + 这些编号，n = 取消：", es: "Enter = limpiar lo seguro (verde y amarillo), a = todo, 12,13 = lo seguro + esos números, n = cancelar:", de: "Enter = sichere Elemente bereinigen (grün und gelb), a = alles, 12,13 = sichere + diese Nummern, n = abbrechen: ", fr: "Entrée = nettoyer les éléments sans risque (verts et jaunes), a = tout, 12,13 = sans risque + ces numéros, n = annuler :", tr: "Enter = güvenli öğeleri temizle (yeşil ve sarı), a = hepsi, 12,13 = güvenliler + bu numaralar, n = iptal:", tw: "Enter = 清理安全項目（綠色與黃色）、a = 全部、12,13 = 安全項目 + 指定編號、n = 取消：", uk: "Enter = очистити безпечне (зелене й жовте), a = усе, 12,13 = безпечне + ці номери, n = скасувати: "));
+        if let (Mode::Full, Some(mode)) = (mode, mode_named(&answer)) { return clean(recs, tot, drive, Opts { mode, ..o }); }
+        select(&answer, &mut sel);
     }
     if !sel.contains(&true) { if ask { line(t!("Ничего не удалено. Нажмите Enter, чтобы закрыть.", "Nothing was deleted. Press Enter to close.", ja: "何も削除されませんでした。Enter キーを押すと閉じます。", pt: "Nada foi excluído. Pressione Enter para fechar.", zh: "未删除任何内容。按 Enter 关闭。", es: "No se eliminó nada. Pulsa Enter para cerrar.", de: "Es wurde nichts gelöscht. Drücken Sie Enter zum Schließen.", fr: "Aucun élément n’a été supprimé. Appuyez sur Entrée pour fermer.", tr: "Hiçbir şey silinmedi. Kapatmak için Enter'a bas.", tw: "未刪除任何項目。按 Enter 鍵關閉。", uk: "Нічого не видалено. Натисніть Enter, щоб закрити.")); } return; }
 
@@ -255,11 +273,12 @@ pub fn clean(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char, app
             match i.how {
                 How::Components | How::Hibernation => {}
                 How::Wipe => wipe(p, i.min_age),
-                How::Remove => remove(p),
+                How::Remove => if i.min_age.is_zero() || older(p, i.min_age) { remove(p) }, // the answer may have taken minutes
+                How::Target => if rust::still_unused(p) { remove(p) },
                 How::Quarantine => { seq += 1; if !quarantine(p, stamp, seq) { println!("{}", tf!("не удалось убрать: {}", "could not remove: {}", ja: "削除できませんでした: {}", pt: "não foi possível remover: {}", zh: "无法移除：{}", es: "no se pudo eliminar: {}", de: "konnte nicht entfernt werden: {}", fr: "impossible de supprimer : {}", tr: "kaldırılamadı: {}", tw: "無法移除：{}", uk: "не вдалося прибрати: {}", p.display())); } }
             }
         }
-        let left: u64 = i.paths.iter().map(|p| measure(i.how, p)).sum();
+        let left: u64 = i.paths.iter().map(|p| measure(i, p)).sum();
         let gone = i.bytes.saturating_sub(left);
         if i.how == How::Quarantine { held += gone } else { freed += gone }
         if left > 0 && i.how != How::Quarantine { println!("{}", tf!("частично осталось {} (занято программой или нет прав): {}", "partially left {} (in use by a program or no rights): {}", ja: "{} が残りました (プログラムが使用中、または権限がありません): {}", pt: "{} restaram parcialmente (em uso por um programa ou sem permissão): {}", zh: "部分残留 {}（被程序占用或没有权限）：{}", es: "quedó en parte {} (en uso por un programa o sin permisos): {}", de: "teilweise übrig geblieben: {} (von einem Programm verwendet oder keine Rechte): {}", fr: "{} partiellement conservé (utilisé par un programme ou droits insuffisants) : {}", tr: "{} kısmen kaldı (program kullanıyor veya izin yok): {}", tw: "部分殘留 {}（正被程式使用中或權限不足）：{}", uk: "частково залишилося {} (зайнято програмою або немає прав): {}", human(left), i.label)); }

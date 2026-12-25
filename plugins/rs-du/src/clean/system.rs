@@ -3,12 +3,23 @@ use super::*;
 use winrust_common::launch::system_program;
 
 /// What cleaning the item would give back at `p`.
-pub(super) fn measure(how: How, p: &Path) -> u64 {
-    match how {
+pub(super) fn measure(i: &Item, p: &Path) -> u64 {
+    match i.how {
         How::Hibernation => size_of(p) / 2, // a full file is 40% of the RAM, a reduced one 20%
         How::Components => 0, // only DISM knows, and asking it takes minutes
+        How::Wipe if !i.min_age.is_zero() => old_bytes(p, i.min_age), // newer files stay, so they are not promised
         _ => size_of(p),
     }
+}
+
+/// Fills in the sizes that are not known yet, a thread per item: caches of many small files are slow to list.
+pub(super) fn measure_all(items: &mut [Item]) {
+    let list = &*items;
+    let sizes: Vec<u64> = std::thread::scope(|s| {
+        let jobs: Vec<_> = list.iter().map(|i| s.spawn(|| if i.bytes == 0 { i.paths.iter().map(|p| measure(i, p)).sum() } else { i.bytes })).collect();
+        jobs.into_iter().map(|j| j.join().unwrap_or(0)).collect()
+    });
+    for (i, bytes) in items.iter_mut().zip(sizes) { i.bytes = bytes; }
 }
 
 pub(super) fn free_space(drive: char) -> u64 {

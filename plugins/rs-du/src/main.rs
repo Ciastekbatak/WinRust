@@ -1,6 +1,7 @@
 // rs-du [X:] [--top N] [--depth D] [--logical] [--json]
 // rs-du [X:] --clean --ask       numbered list by risk, asks what to clean, waits for Enter at the end (used by the topbar menu)
 // rs-du [X:] --clean [--apply [--all|--safe]]   list (or delete: default = green+yellow, --all = everything, --safe = green only)
+// rs-du [X:] --clean --ai | --rust ...   the same with a shorter list: only leftovers of AI coding tools | only of Rust builds
 // rs-du [X:] --restore | --purge   bring quarantined files back | empty the quarantine now (it also empties itself after 30 days)
 #[macro_use]
 extern crate winrust_common;
@@ -20,7 +21,7 @@ fn dir_size(p: &Path) -> u64 {
         .map(|e| match e.file_type() {
             Ok(t) if t.is_symlink() => 0,
             Ok(t) if t.is_dir() => dir_size(&e.path()),
-            Ok(_) => fs::symlink_metadata(e.path()).map_or(0, |m| m.len()),
+            Ok(_) => e.metadata().map_or(0, |m| m.len()), // from the folder listing: no file is opened
             Err(_) => 0,
         })
         .sum()
@@ -60,11 +61,23 @@ fn wipe(p: &Path, min_age: std::time::Duration) {
     }
 }
 
+/// Bytes `wipe` would take from `p`: files newer than `min_age` stay.
+fn old_bytes(p: &Path, min_age: std::time::Duration) -> u64 {
+    fs::read_dir(p).into_iter().flatten().flatten().map(|e| match e.file_type() {
+        Ok(t) if t.is_dir() => old_bytes(&e.path(), min_age),
+        Ok(t) if t.is_file() => e.metadata().ok().filter(|m| untouched(m, min_age)).map_or(0, |m| m.len()),
+        _ => 0,
+    }).sum()
+}
+
+fn untouched(m: &fs::Metadata, age: std::time::Duration) -> bool {
+    [m.modified(), m.created()].into_iter().flatten().all(|t| t.elapsed().is_ok_and(|e| e >= age))
+}
+
 /// Neither written nor created within `age` (a folder: nothing inside it either).
 fn older(p: &Path, age: std::time::Duration) -> bool {
     let Ok(m) = p.symlink_metadata() else { return false };
-    let own = [m.modified(), m.created()].into_iter().flatten().all(|t| t.elapsed().is_ok_and(|e| e >= age));
-    own && (!m.is_dir() || fs::read_dir(p).into_iter().flatten().flatten().all(|e| older(&e.path(), age)))
+    untouched(&m, age) && (!m.is_dir() || fs::read_dir(p).into_iter().flatten().flatten().all(|e| older(&e.path(), age)))
 }
 
 /// `path_of(recs, id, _).1`, capped at `cap`, without building the path: stops walking once `cap` parts are counted.
@@ -89,7 +102,7 @@ fn scan_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Option<(char, usize
                 let value = args.next()?.parse().ok()?;
                 (if arg == "--top" { &mut top } else { &mut depth }).get_or_insert(value);
             }
-            "--logical" | "--json" | "--clean" | "--apply" | "--ask" | "--all" | "--safe" | "--restore" | "--purge" => {}
+            "--logical" | "--json" | "--clean" | "--apply" | "--ask" | "--all" | "--safe" | "--ai" | "--rust" | "--restore" | "--purge" => {}
             _ => match arg.as_bytes() {
                 [c, b':'] | [c, b':', b'\\' | b'/'] if c.is_ascii_alphabetic() && drive.is_none() => drive = Some(c.to_ascii_uppercase() as char),
                 _ => return None,
@@ -104,18 +117,20 @@ fn main() {
     let a: Vec<String> = winrust_common::launch::args().skip(1).collect();
     let flag = |f: &str| a.iter().any(|x| x == f);
     let Some((drive, top, depth)) = scan_args(a.iter().map(String::as_str)) else {
-        eprintln!("rs-du [X:] [--top N] [--depth N] [--logical] [--json] [--clean [--apply | --ask] [--all | --safe] | --restore | --purge]");
+        eprintln!("rs-du [X:] [--top N] [--depth N] [--logical] [--json] [--clean [--apply | --ask] [--all | --safe] [--ai | --rust] | --restore | --purge]");
         std::process::exit(2);
     };
     let (logical, json) = (flag("--logical"), flag("--json"));
     if flag("--restore") { return clean::restore(drive); }
     if flag("--purge") { return clean::purge(drive, true); }
+    let o = clean::Opts { mode: if flag("--ai") { clean::Mode::Ai } else if flag("--rust") { clean::Mode::Rust } else { clean::Mode::Full }, apply: flag("--apply"), ask: flag("--ask"), all: flag("--all"), safe_only: flag("--safe") };
+    if flag("--clean") && o.mode == clean::Mode::Ai { return clean::clean(&HashMap::new(), &HashMap::new(), drive, o); } // known places only: no scan
     let t = std::time::Instant::now();
     let out = scan_detailed(drive).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
     for issue in &out.issues { eprintln!("{}", issue.message()); }
     let recs = out.recs; // warnings go to stderr, keeping --json stdout valid
     let tot = totals(&recs, logical);
-    if flag("--clean") { clean::clean(&recs, &tot, drive, flag("--apply"), flag("--ask"), flag("--all"), flag("--safe")); return; }
+    if flag("--clean") { clean::clean(&recs, &tot, drive, o); return; }
     let mut dirs: Vec<(u32, u64)> = vec![];
     let mut files: Vec<(u32, u64)> = vec![];
     for (&id, &s) in &tot {
@@ -227,6 +242,7 @@ mod tests {
         fs::write(d.join("a/b/f"), [0u8; 100]).unwrap();
         fs::write(d.join("g"), [0u8; 50]).unwrap();
         assert_eq!(dir_size(&d), 150);
+        assert_eq!((old_bytes(&d, std::time::Duration::from_secs(3600)), old_bytes(&d, std::time::Duration::ZERO)), (0, 150));
         wipe(&d, std::time::Duration::from_secs(3600));
         assert_eq!(dir_size(&d), 150, "new files stay");
         wipe(&d, std::time::Duration::ZERO);
