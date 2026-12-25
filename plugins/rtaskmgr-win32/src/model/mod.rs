@@ -3,6 +3,7 @@ use crate::ui::*;
 
 mod build;
 mod rows;
+mod search;
 
 pub use build::{BuildCtx, build_rows};
 pub use rows::{keep_order, skip_header};
